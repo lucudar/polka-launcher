@@ -158,6 +158,8 @@ class LauncherSettings(context: Context) {
         private set
     var showWifi by mutableStateOf(prefs.getBoolean(K_WIFI, true))
         private set
+    var showRecent by mutableStateOf(prefs.getBoolean(K_SHOW_RECENT, true))
+        private set
     var effects by mutableStateOf(prefs.readEnum(K_EFFECTS, Effects.Auto))
         private set
 
@@ -202,6 +204,11 @@ class LauncherSettings(context: Context) {
     fun updateShowWifi(value: Boolean) {
         showWifi = value
         prefs.edit().putBoolean(K_WIFI, value).apply()
+    }
+
+    fun updateShowRecent(value: Boolean) {
+        showRecent = value
+        prefs.edit().putBoolean(K_SHOW_RECENT, value).apply()
     }
 
     fun updateEffects(value: Effects) {
@@ -353,9 +360,11 @@ class LauncherSettings(context: Context) {
             .remove(K_TILES).remove(K_LABELS).remove(K_BRIGHTNESS).remove(K_AUTOSTART)
             .remove(K_SHOW_FAVS).remove(K_SHOW_ALL).remove(K_ROW_TITLES).remove(K_ADD_TILES)
             .remove(K_WIFI).remove(K_EFFECTS).remove(K_PLAIN).remove(K_WALL_LAYER)
+            .remove(K_SHOW_RECENT)
             .apply()
         plainBackground = false
         wallLayer = false
+        showRecent = true
         showFavorites = true
         showAllApps = true
         rowTitles = true
@@ -402,23 +411,31 @@ class LauncherSettings(context: Context) {
         const val K_EFFECTS = "effects"
         const val K_PLAIN = "plain_background"
         const val K_WALL_LAYER = "wall_layer"
+        const val K_SHOW_RECENT = "show_recent"
     }
 }
 
 /** Счётчик запусков для порядка «Сначала частые». Хранится только на стике, никуда не уходит. */
 class LaunchStats(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("polka_launches", Context.MODE_PRIVATE)
+    private val times = context.applicationContext.getSharedPreferences("polka_recent", Context.MODE_PRIVATE)
 
     fun record(pkg: String) {
         prefs.edit().putInt(pkg, prefs.getInt(pkg, 0) + 1).apply()
+        times.edit().putLong(pkg, System.currentTimeMillis()).apply()
     }
 
     fun snapshot(): Map<String, Int> = buildMap<String, Int> {
         prefs.all.forEach { (key, value) -> if (value is Int) put(key, value) }
     }
 
+    /** Для ряда «Недавние»: пакеты по времени последнего запуска, свежие первыми. */
+    fun recent(): List<String> =
+        times.all.entries.filter { it.value is Long }.sortedByDescending { it.value as Long }.map { it.key }
+
     fun clear() {
         prefs.edit().clear().apply()
+        times.edit().clear().apply()
     }
 }
 

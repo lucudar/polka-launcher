@@ -58,6 +58,9 @@ private const val K_UPDATE = "update"
 private const val K_APPS = "apps"
 private const val K_ADD = "+"
 
+/** Сколько плиток в ряду «Недавние». */
+private const val RECENT_MAX = 8
+
 private val ARROWS = intArrayOf(
     KeyEvent.KEYCODE_DPAD_LEFT,
     KeyEvent.KEYCODE_DPAD_RIGHT,
@@ -84,10 +87,12 @@ private data class HomeModel(
     val apps: List<AppEntry>?,
     val favorites: List<String>,
     val counts: Map<String, Int>,
+    val recent: List<String>,
     val hidden: Set<String>,
     val sort: SortMode,
     val rows: List<AppRow>,
     val showFavorites: Boolean,
+    val showRecent: Boolean,
     val showAll: Boolean,
     val titles: Boolean,
     val adds: Boolean,
@@ -132,6 +137,10 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
     var apps by mutableStateOf<List<AppEntry>?>(null)
     var favorites by mutableStateOf(store.read())
     var counts by mutableStateOf(stats.snapshot())
+    var recent by mutableStateOf(stats.recent())
+
+    /** Полка на экране. В фоне, пока идёт видео, за погодой не ходим. */
+    var onScreen by mutableStateOf(false)
     var net by mutableStateOf(Net.None)
     var menu by mutableStateOf<MenuTarget?>(null)
     var settingsOpen by mutableStateOf(false)
@@ -162,6 +171,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
     private var model: HomeModel? = null
     private var visible: List<AppEntry> = emptyList()
     private var favList: List<AppEntry> = emptyList()
+    private var recentList: List<AppEntry> = emptyList()
     private var rowApps: List<Pair<AppRow, List<AppEntry>>> = emptyList()
     private var bakedKey: List<Any>? = null
     private var blurredFor: Wallpaper? = null
@@ -190,8 +200,8 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
             }
         }
         activity.lifecycleScope.launch {
-            snapshotFlow { settings.weatherOn to settings.city }.collectLatest { (on, city) ->
-                if (!on) return@collectLatest
+            snapshotFlow { Triple(settings.weatherOn, settings.city, onScreen) }.collectLatest { (on, city, shown) ->
+                if (!on || !shown) return@collectLatest
                 while (true) {
                     weather.refresh(city, force = false)
                     delay(10 * 60_000L)
@@ -205,6 +215,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
 
     fun onResume() {
         tickClock()
+        recent = stats.recent()
         reload()
         if (settings.autoUpdate && updater.due()) {
             activity.lifecycleScope.launch {
@@ -334,10 +345,12 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
         apps = apps,
         favorites = favorites,
         counts = counts,
+        recent = recent,
         hidden = settings.hidden,
         sort = settings.sort,
         rows = settings.rows,
         showFavorites = settings.showFavorites,
+        showRecent = settings.showRecent,
         showAll = settings.showAllApps,
         titles = settings.rowTitles,
         adds = settings.addTiles,
@@ -490,6 +503,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
         visible = arrangeApps(all, m.hidden, m.sort, m.counts)
         favList = pickFavorites(visible, m.favorites)
         val byPkg = visible.associateBy { it.pkg }
+        recentList = if (m.showRecent) m.recent.mapNotNull { byPkg[it] }.take(RECENT_MAX) else emptyList()
         rowApps = m.rows.map { row -> row to row.apps.mapNotNull { byPkg[it] } }
 
         val specs = buildList<ShelfSpec> {
@@ -502,6 +516,9 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
                     }
                 }
                 add(ShelfSpec("fav", "Избранное", items, favW, favH))
+            }
+            if (recentList.isNotEmpty()) {
+                add(ShelfSpec("recent", "Недавние", recentList.map { ShelfItem.App(it) }, allW, allH))
             }
             rowApps.forEach { (row, list) ->
                 if (list.isEmpty() && !m.adds) return@forEach
@@ -539,7 +556,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
         rowsHost.calm = m.calm
         rowsHost.lite = m.lite
         // Без своих рядов экран не прокручивается: воздух под шапкой как раньше, по высоте экрана.
-        val standard = m.rows.isEmpty() && m.showFavorites && m.showAll && m.titles
+        val standard = m.rows.isEmpty() && m.showFavorites && m.showAll && m.titles && recentList.isEmpty()
         val labelSpace = if (m.labels == TileLabels.Off) 0f else Layout.labelSpace.value
         val fixed = Layout.safeTop.value + Layout.barHeight.value + Layout.shelfChrome.value * 2 + Space.xl.value +
             m.size.favH.value + m.size.allH.value + labelSpace * 2 + Layout.safeBottom.value
@@ -558,6 +575,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
 
     private fun listFor(prefix: String): List<AppEntry> = when {
         prefix == "fav" -> favList
+        prefix == "recent" -> recentList
         prefix.startsWith("row:") -> rowApps.firstOrNull { "row:${it.first.id}" == prefix }?.second.orEmpty()
         else -> visible
     }
@@ -737,7 +755,8 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
             MenuAction.ToggleFavorite -> toggleFavorite(target)
             MenuAction.Move -> {
                 // Из «Всех приложений» двигаем копию в избранном: туда же и фокус.
-                val key = if (target.focusKey.startsWith("all:")) "fav:${target.app.pkg}" else target.focusKey
+                val copy = target.focusKey.startsWith("all:") || target.focusKey.startsWith("recent:")
+                val key = if (copy) "fav:${target.app.pkg}" else target.focusKey
                 closeMenu(key)
                 moving = key
             }
@@ -800,6 +819,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
     fun onResetStats() {
         stats.clear()
         counts = emptyMap()
+        recent = emptyList()
     }
 
     fun refreshWeather() {
@@ -1032,6 +1052,8 @@ class RowsHost(context: Context) : FrameLayout(context) {
         // Ряд удалили или он стал короче: не оставлять пустоту внизу.
         val max = (column.measuredHeight - height).coerceAtLeast(0).toFloat()
         if (-target > max) move(-max, animate = false)
+        // Ряд выше появился или пропал (например, «Недавние»): ряд в фокусе остаётся у верха области.
+        column.focusedChild?.let { reveal(it.top) }
     }
 
     override fun requestChildFocus(child: View?, focused: View?) {
@@ -1114,7 +1136,17 @@ class ShelfView(context: Context, private val prefix: String, host: ShelfHost) :
             lp.height = listH
             list.layoutParams = lp
         }
-        adapter.submitList(items)
+        if (prefix == "recent") {
+            // «Недавние» переставляются после запуска: плитка в фокусе должна остаться на экране.
+            adapter.submitList(items) {
+                list.post {
+                    val cell = list.focusedChild ?: return@post
+                    cell.requestRectangleOnScreen(android.graphics.Rect(0, 0, cell.width, cell.height), false)
+                }
+            }
+        } else {
+            adapter.submitList(items)
+        }
         (layoutParams as? MarginLayoutParams)?.let {
             if (it.topMargin != gapTop) {
                 it.topMargin = gapTop

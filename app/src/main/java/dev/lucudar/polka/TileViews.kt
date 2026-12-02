@@ -192,7 +192,8 @@ class TileView(context: Context) : View(context) {
             }
             facePaint.shader != null -> canvas.drawRoundRect(rect, radius, radius, facePaint)
             else -> {
-                fillPaint.color = Palette.tile.argb
+                // Без ТВ-баннера: фон в тон иконки, если у неё есть цвет.
+                fillPaint.color = app?.tone?.takeIf { it != 0 } ?: Palette.tile.argb
                 canvas.drawRoundRect(rect, radius, radius, fillPaint)
                 drawIconFace(canvas, w, h)
             }
@@ -474,6 +475,11 @@ class ShelfAdapter(
                 host.onMoveDone()
             }
             return arrow || isSelectKeyCode(code)
+        }
+        // Кнопка «Меню» на пульте: то же меню, что по удержанию OK.
+        if (code == KeyEvent.KEYCODE_MENU) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) host.onTileMenu(prefix, app, cell.tile)
+            return true
         }
         if (!isSelectKeyCode(code)) return false
         when (event.action) {

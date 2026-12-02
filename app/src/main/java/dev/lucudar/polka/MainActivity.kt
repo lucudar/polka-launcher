@@ -30,6 +30,17 @@ class MainActivity : ComponentActivity() {
         if (intent.hasCategory(Intent.CATEGORY_HOME)) home.onHome()
     }
 
+    /** Полка на экране или в фоне: от этого зависит, ходить ли за погодой. */
+    override fun onStart() {
+        super.onStart()
+        home.onScreen = true
+    }
+
+    override fun onStop() {
+        home.onScreen = false
+        super.onStop()
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (::home.isInitialized && home.throttle(event)) return true
         return super.dispatchKeyEvent(event)

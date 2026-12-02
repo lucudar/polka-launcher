@@ -9,7 +9,9 @@ import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -26,9 +28,52 @@ data class AppEntry(
     val icon: ImageBitmap?,
     val isSystem: Boolean,
     val installedAt: Long,
+    /** Тон плитки без ТВ-баннера, ARGB. 0: обычная тёмная плитка. */
+    val tone: Int = 0,
 )
 
-private class Visual(val stamp: Long, val label: String, val banner: ImageBitmap?, val icon: ImageBitmap?)
+private class Visual(val stamp: Long, val label: String, val banner: ImageBitmap?, val icon: ImageBitmap?, val tone: Int)
+
+private const val HUE_BINS = 12
+
+/**
+ * Тон плитки для приложения без ТВ-баннера: самый заметный цвет иконки, приглушённый и тёмный,
+ * чтобы светлая подпись читалась. Серая или чёрно-белая иконка: 0, плитка остаётся обычной.
+ */
+private fun iconTone(bitmap: Bitmap): Int {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return 0
+    val pixels = IntArray(w * h)
+    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+    val hsl = FloatArray(3)
+    val weight = FloatArray(HUE_BINS)
+    val hueSum = FloatArray(HUE_BINS)
+    val satSum = FloatArray(HUE_BINS)
+    var opaque = 0
+    var i = 0
+    while (i < pixels.size) {
+        val p = pixels[i]
+        i += 7
+        if ((p ushr 24) < 200) continue
+        opaque++
+        ColorUtils.colorToHSL(p, hsl)
+        // Серое, почти чёрное и почти белое цвета не дают.
+        if (hsl[1] < 0.25f || hsl[2] < 0.15f || hsl[2] > 0.9f) continue
+        val bin = (hsl[0] / (360f / HUE_BINS)).toInt().coerceIn(0, HUE_BINS - 1)
+        weight[bin] += 1f
+        hueSum[bin] += hsl[0]
+        satSum[bin] += hsl[1]
+    }
+    var best = 0
+    for (k in 1 until HUE_BINS) if (weight[k] > weight[best]) best = k
+    val count = weight[best]
+    if (opaque < 24 || count < opaque * 0.08f) return 0
+    hsl[0] = hueSum[best] / count
+    hsl[1] = (satSum[best] / count).coerceIn(0.3f, 0.5f)
+    hsl[2] = 0.25f
+    return ColorUtils.HSLToColor(hsl)
+}
 
 /**
  * Список приложений: сначала ТВ-приложения (баннер 320 x 180), потом обычные.
@@ -68,7 +113,8 @@ class AppRepository(context: Context) {
             val bannerDrawable = if (tv) runCatching { activity.loadBanner(pm) ?: app.loadBanner(pm) }.getOrNull() else null
             val banner = bannerDrawable?.render(BANNER_W, BANNER_H)
             val icon = if (banner == null) runCatching { activity.loadIcon(pm) }.getOrNull()?.render(ICON_PX, ICON_PX) else null
-            Visual(stamp, label, banner, icon).also { cache[pkg] = it }
+            val tone = icon?.let { runCatching { iconTone(it.asAndroidBitmap()) }.getOrDefault(0) } ?: 0
+            Visual(stamp, label, banner, icon, tone).also { cache[pkg] = it }
         }
         return AppEntry(
             pkg = pkg,
@@ -77,6 +123,7 @@ class AppRepository(context: Context) {
             icon = visual.icon,
             isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
             installedAt = packageInfo?.firstInstallTime ?: 0L,
+            tone = visual.tone,
         )
     }
 

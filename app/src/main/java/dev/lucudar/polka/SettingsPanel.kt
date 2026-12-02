@@ -568,6 +568,13 @@ private fun ShelvesPage(
         settings.updateShowFavorites(!settings.showFavorites)
     }
     PanelRow(
+        env, "home:recent", "Ряд «Недавние»",
+        description = "Последние запущенные приложения",
+        toggle = settings.showRecent,
+    ) {
+        settings.updateShowRecent(!settings.showRecent)
+    }
+    PanelRow(
         env, "home:all", "Ряд «Все приложения»",
         description = if (settings.showAllApps) "Длинный ряд внизу" else "Скрыт: все приложения по\u00A0кнопке с\u00A0сеткой в\u00A0шапке",
         toggle = settings.showAllApps,
