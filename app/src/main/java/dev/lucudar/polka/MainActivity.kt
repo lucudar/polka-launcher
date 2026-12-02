@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         home.onScreen = false
         super.onStop()
+        home.warmOverlay()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

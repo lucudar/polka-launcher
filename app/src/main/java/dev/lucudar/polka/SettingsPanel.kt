@@ -116,6 +116,8 @@ fun SettingsPanel(
     onResetFavorites: () -> Unit,
     onResetStats: () -> Unit,
     onClosed: () -> Unit,
+    speed: SpeedMeter? = null,
+    onMeasure: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val look = LocalLook.current
@@ -322,7 +324,10 @@ fun SettingsPanel(
                             onEmptied = { pop() },
                         )
                         Page.Startup -> StartupPage(env, settings, apps)
-                        Page.Comfort -> ComfortPage(env, settings)
+                        Page.Comfort -> ComfortPage(env, settings, speed) {
+                            onMeasure()
+                            closing = true
+                        }
                         Page.System -> SystemPage(env, net, onOpen = { openScreen(it) })
                         Page.About -> AboutPage(
                             env = env,
@@ -726,7 +731,7 @@ private fun SystemPage(env: RowEnv, net: Net, onOpen: (SystemScreen) -> Unit) {
 }
 
 @Composable
-private fun ComfortPage(env: RowEnv, settings: LauncherSettings) {
+private fun ComfortPage(env: RowEnv, settings: LauncherSettings, speed: SpeedMeter?, onMeasure: () -> Unit) {
     val look = LocalLook.current
     PanelRow(
         env, "comfort:effects", "Эффекты",
@@ -752,6 +757,19 @@ private fun ComfortPage(env: RowEnv, settings: LauncherSettings) {
         toggle = settings.reduceMotion,
     ) {
         settings.updateReduceMotion(!settings.reduceMotion)
+    }
+    if (speed != null) {
+        PanelRow(
+            env, "comfort:measure", "Замерить плавность",
+            description = "Панель закроется, листай ряды 10 с",
+            value = if (speed.running) "идёт" else null,
+        ) {
+            if (!speed.running) onMeasure()
+        }
+        speed.frames?.let { PanelHint("Замер: $it") }
+        speed.framesBefore?.let { PanelHint("До этого: $it") }
+        speed.startCached?.let { PanelHint("Запуск до плиток: $it") }
+        speed.startFresh?.let { PanelHint("Запуск без кеша плиток: $it") }
     }
 }
 

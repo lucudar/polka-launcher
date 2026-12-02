@@ -14,11 +14,16 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.text.Collator
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 @Immutable
 data class AppEntry(
@@ -32,7 +37,8 @@ data class AppEntry(
     val tone: Int = 0,
 )
 
-private class Visual(val stamp: Long, val label: String, val banner: ImageBitmap?, val icon: ImageBitmap?, val tone: Int)
+/** Всё, что нужно плитке, кроме сведений о пакете. Лежит в памяти и в кеше на диске, см. TileCache. */
+class Visual(val stamp: Long, val label: String, val banner: ImageBitmap?, val icon: ImageBitmap?, val tone: Int)
 
 private const val HUE_BINS = 12
 
@@ -82,8 +88,14 @@ private fun iconTone(bitmap: Bitmap): Int {
 class AppRepository(context: Context) {
     private val appContext = context.applicationContext
     private val pm: PackageManager = appContext.packageManager
-    private val cache = HashMap<String, Visual>()
+    private val cache: MutableMap<String, Visual> = ConcurrentHashMap()
+    private val disk = TileCache(appContext)
+    private val hits = AtomicInteger()
     private val mutex = Mutex()
+
+    /** Сколько плиток последняя загрузка взяла из кеша на диске. Нужно замеру запуска. */
+    val diskHits: Int
+        get() = hits.get()
 
     suspend fun load(): List<AppEntry> = mutex.withLock {
         withContext(Dispatchers.IO) {
@@ -92,9 +104,19 @@ class AppRepository(context: Context) {
             query(Intent.CATEGORY_LAUNCHER).forEach { found.putIfAbsent(it.activityInfo.packageName, it to false) }
             found.remove(appContext.packageName)
             cache.keys.retainAll(found.keys)
+            disk.open(Locale.getDefault().toLanguageTag())
+            hits.set(0)
+            // Плитки собираются в три потока: чтение с диска и из чужих APK хорошо делится между ядрами.
+            val items = found.entries.toList()
+            val parts = items.chunked(((items.size + WORKERS - 1) / WORKERS).coerceAtLeast(1))
+            val entries = coroutineScope {
+                parts.map { part -> async { part.map { entry(it.key, it.value.first, it.value.second) } } }
+                    .awaitAll()
+                    .flatten()
+            }
+            disk.prune(HashSet(found.keys))
             val collator = Collator.getInstance(Locale.getDefault())
-            found.map { (pkg, value) -> entry(pkg, value.first, value.second) }
-                .sortedWith(Comparator { a, b -> collator.compare(a.label, b.label) })
+            entries.sortedWith(Comparator { a, b -> collator.compare(a.label, b.label) })
         }
     }
 
@@ -108,13 +130,19 @@ class AppRepository(context: Context) {
         val app = activity.applicationInfo
         val packageInfo = runCatching { pm.getPackageInfo(pkg, 0) }.getOrNull()
         val stamp = packageInfo?.lastUpdateTime ?: 0L
-        val visual = cache[pkg]?.takeIf { it.stamp == stamp } ?: run {
+        val visual = cache[pkg]?.takeIf { it.stamp == stamp } ?: disk.read(pkg, stamp)?.also {
+            cache[pkg] = it
+            hits.incrementAndGet()
+        } ?: run {
             val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault(pkg)
             val bannerDrawable = if (tv) runCatching { activity.loadBanner(pm) ?: app.loadBanner(pm) }.getOrNull() else null
             val banner = bannerDrawable?.render(BANNER_W, BANNER_H)
             val icon = if (banner == null) runCatching { activity.loadIcon(pm) }.getOrNull()?.render(ICON_PX, ICON_PX) else null
             val tone = icon?.let { runCatching { iconTone(it.asAndroidBitmap()) }.getOrDefault(0) } ?: 0
-            Visual(stamp, label, banner, icon, tone).also { cache[pkg] = it }
+            Visual(stamp, label, banner, icon, tone).also {
+                cache[pkg] = it
+                disk.write(pkg, it)
+            }
         }
         return AppEntry(
             pkg = pkg,
@@ -135,6 +163,7 @@ class AppRepository(context: Context) {
         const val BANNER_W = 320
         const val BANNER_H = 180
         const val ICON_PX = 128
+        const val WORKERS = 3
     }
 }
 

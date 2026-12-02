@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 private const val K_SETTINGS = "settings"
@@ -131,6 +132,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
     val stats = LaunchStats(context)
     val weather = WeatherModel(context)
     val updater = Updater(context)
+    val speed = SpeedMeter(activity)
     val backdrop = Backdrop()
     private val weak = context.isWeakDevice()
 
@@ -178,10 +180,24 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
     private var blurred: Bitmap? = null
     private var bakeJob: Job? = null
     private var loadedOnce = false
+    private var reloadJob: Job? = null
+    private var overlayAdded = false
     private var toastText: String? = null
     private val hideToast = Runnable { setToast(null) }
 
     fun start() {
+        // Состояние Compose здесь пишется и вне Compose: список приложений, сеть, настройки.
+        // Рассылку таких изменений обычно запускает слой Compose, но он теперь создаётся позже,
+        // поэтому рассылаем сами: одно сообщение главному потоку на пачку записей.
+        val queued = AtomicBoolean(false)
+        Snapshot.registerGlobalWriteObserver {
+            if (queued.compareAndSet(false, true)) {
+                main.post {
+                    queued.set(false)
+                    Snapshot.sendApplyNotifications()
+                }
+            }
+        }
         buildViews()
         activity.setContentView(root)
         watchNetwork()
@@ -252,13 +268,21 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
     }
 
     private fun reload() {
-        activity.lifecycleScope.launch {
+        // Первая загрузка идёт сразу и не прерывается. Дальше пачка событий (возврат на экран,
+        // установка, обновление) сливается в одну сверку, и та ждёт, пока экран покажется.
+        if (!loadedOnce && reloadJob?.isActive == true) return
+        reloadJob?.cancel()
+        reloadJob = activity.lifecycleScope.launch {
+            if (loadedOnce) delay(350)
             val loaded = repository.load()
             val seeded = store.seedOnce(loaded.mapTo(HashSet()) { it.pkg })
             if (seeded != null) favorites = seeded
             val firstLoad = !loadedOnce
             loadedOnce = true
             apps = loaded
+            // Изменение рассылаем сразу: плитки не ждут очереди главного потока.
+            Snapshot.sendApplyNotifications()
+            if (firstLoad) main.post { speed.noteStart(repository.diskHits > 0) }
             if (firstLoad) runAutostart(loaded)
             val shown = arrangeApps(loaded, settings.hidden, settings.sort, counts)
             val shownPkgs = shown.mapTo(HashSet()) { it.pkg }
@@ -376,13 +400,22 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
     private fun render(m: HomeModel) {
         val previous = model
         model = m
-        if (previous == null || previous.wallpaper != m.wallpaper || previous.dim != m.dim || previous.lite != m.lite || previous.plain != m.plain) {
+        if (previous == null || previous.wallpaper != m.wallpaper || previous.dim != m.dim || previous.lite != m.lite ||
+            previous.plain != m.plain || previous.layer != m.layer
+        ) {
             updateWallpaper(m)
         }
         if (previous?.clock != m.clock) tickClock()
         renderTopBar(m)
-        renderShelves(m)
+        if (previous == null || shelvesDiffer(previous, m)) renderShelves(m)
     }
+
+    /** Ряды зависят не от всего: обои, шапка, сеть, погода и открытая панель их не трогают. */
+    private fun shelvesDiffer(a: HomeModel, b: HomeModel): Boolean = a.copy(
+        wallpaper = b.wallpaper, plain = b.plain, layer = b.layer, dim = b.dim, solid = b.solid,
+        clock = b.clock, showDate = b.showDate, weather = b.weather, update = b.update,
+        showWifi = b.showWifi, net = b.net, settingsOpen = b.settingsOpen,
+    ) != b
 
     private fun updateWallpaper(m: HomeModel) {
         val key = listOf(m.wallpaper, m.dim, m.lite, m.layer)
@@ -693,8 +726,25 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
 
     private fun overlayOpen() = menu != null || settingsOpen || pickerFor != null || drawerOpen
 
+    /**
+     * Слой Compose (меню, сетка, настройки) создаётся не на старте, а когда Полка первый раз ушла
+     * с экрана или при первом открытии: холодный запуск не ждёт того, чего ещё не видно.
+     */
+    private fun ensureOverlay() {
+        if (overlayAdded) return
+        overlayAdded = true
+        overlay.setContent { OverlayHost(this@HomeController) }
+        root.addView(overlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+    }
+
+    /** Полка ушла с экрана: слой собирается сейчас, пока этого никто не видит. */
+    fun warmOverlay() {
+        if (loadedOnce) ensureOverlay()
+    }
+
     /** Фокус уходит в слой Compose, ряды и шапка его не отдают, пока слой открыт. */
     private fun openOverlay(change: () -> Unit) {
+        ensureOverlay()
         content.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         overlay.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         Snapshot.withMutableSnapshot { change() }
@@ -834,12 +884,33 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
         activity.lifecycleScope.launch { updater.downloadAndInstall() }
     }
 
+    /** Замер плавности из настроек: панель закрывается, 10 секунд считаем кадры главного экрана. */
+    fun startMeasure() {
+        if (speed.running) return
+        setToast("Замер 10 секунд: листай ряды вправо и вниз")
+        // Пауза, чтобы в замер не попало закрытие панели настроек.
+        main.postDelayed({
+            speed.measure(10_000L, modeText()) { result ->
+                setToast(if (result != null) "Замер: $result" else "Замер не вышел: кадров слишком мало, листай ряды", 12_000L)
+            }
+        }, 700L)
+    }
+
+    private fun modeText(): String {
+        val wall = when {
+            settings.plainBackground -> "без обоев"
+            layerOn -> "обои слоем"
+            else -> "обои"
+        }
+        return wall + if (lite) ", лёгкие эффекты" else ", полные эффекты"
+    }
+
     // ---------- Подсказки внизу ----------
 
-    private fun setToast(text: String?) {
+    private fun setToast(text: String?, millis: Long = 3_000L) {
         toastText = text
         main.removeCallbacks(hideToast)
-        if (text != null) main.postDelayed(hideToast, 3_000)
+        if (text != null) main.postDelayed(hideToast, millis)
         showPill()
     }
 
@@ -909,8 +980,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
 
         overlay.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         overlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-        overlay.setContent { OverlayHost(this@HomeController) }
-        root.addView(overlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        // Сам слой добавляется позже, см. ensureOverlay(): на старте он не нужен.
 
         root.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             backdrop.rootSize = IntSize(v.width, v.height)
