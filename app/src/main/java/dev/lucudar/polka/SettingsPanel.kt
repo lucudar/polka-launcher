@@ -88,7 +88,7 @@ private enum class Page(val title: String) {
     AppRows("Добавить в ряд"),
     Weather("Погода"),
     Cities("Город"),
-    Dream("Заставка"),
+    Dream("Фоновый экран"),
     Update("Обновление"),
 }
 
@@ -118,6 +118,7 @@ fun SettingsPanel(
     onClosed: () -> Unit,
     speed: SpeedMeter? = null,
     onMeasure: () -> Unit = {},
+    onFindCity: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val look = LocalLook.current
@@ -198,8 +199,8 @@ fun SettingsPanel(
         Page.RowApps -> apps.firstOrNull { it.pkg !in settings.hidden }?.let { "rowapp:${it.pkg}" }
         Page.AppRows -> settings.rows.firstOrNull()?.let { "approws:${it.id}" } ?: "approws:new"
         Page.Weather -> "weather:on"
-        Page.Cities -> "city:${settings.city.name}"
-        Page.Dream -> "dream:open"
+        Page.Cities -> if (settings.place != null) "city:custom" else "city:${settings.city.name}"
+        Page.Dream -> "dream:after"
         Page.Update -> if (updater.available != null) "update:install" else "update:check"
     }
 
@@ -303,7 +304,7 @@ fun SettingsPanel(
                             weatherValue = if (!settings.weatherOn) {
                                 "выключена"
                             } else {
-                                weather.current(settings.city)?.tempText ?: "включена"
+                                weather.current(settings.spot)?.tempText ?: "включена"
                             },
                             hasUpdate = updater.available != null,
                             onPush = { target, from -> push(target, from) },
@@ -389,8 +390,8 @@ fun SettingsPanel(
                             onCities = { push(Page.Cities, "weather:city") },
                             onRefresh = onRefreshWeather,
                         )
-                        Page.Cities -> CitiesPage(env, settings)
-                        Page.Dream -> DreamPage(env, onOpen = { openScreen(SystemScreen.Screensaver) })
+                        Page.Cities -> CitiesPage(env, settings, onFindCity)
+                        Page.Dream -> DreamPage(env, settings, onOpen = { openScreen(SystemScreen.Screensaver) })
                         Page.Update -> UpdatePage(
                             env = env,
                             settings = settings,
@@ -447,7 +448,7 @@ private fun MainPage(
     PanelRow(env, "main:weather", "Погода", value = weatherValue, chevron = true) {
         onPush(Page.Weather, "main:weather")
     }
-    PanelRow(env, "main:dream", "Заставка", chevron = true) {
+    PanelRow(env, "main:dream", "Фоновый экран", value = settings.ambient.title, chevron = true) {
         onPush(Page.Dream, "main:dream")
     }
     PanelRow(env, "main:startup", "При включении", value = startupTitle, chevron = true) {
@@ -1151,11 +1152,11 @@ private fun WeatherPage(
     PanelRow(env, "weather:on", "Показывать погоду", toggle = settings.weatherOn) {
         settings.updateWeatherOn(!settings.weatherOn)
     }
-    PanelRow(env, "weather:city", "Город", value = settings.city.title, chevron = true) { onCities() }
+    PanelRow(env, "weather:city", "Город", value = settings.spot.title, chevron = true) { onCities() }
     PanelRow(env, "weather:refresh", "Обновить сейчас", value = if (weather.loading) "загружаю" else null) {
         if (!weather.loading) onRefresh()
     }
-    val now = weather.now?.takeIf { it.city == settings.city }
+    val now = weather.now?.takeIf { it.place == settings.spot }
     PanelHint(
         when {
             now != null -> "Сейчас " + listOf(now.tempText, now.word).filter { it.isNotEmpty() }.joinToString(" ") +
@@ -1168,22 +1169,50 @@ private fun WeatherPage(
 }
 
 @Composable
-private fun CitiesPage(env: RowEnv, settings: LauncherSettings) {
+private fun CitiesPage(env: RowEnv, settings: LauncherSettings, onFind: () -> Unit) {
+    PanelRow(
+        env, "city:find", "Найти свой город",
+        description = "Поиск по\u00A0названию, любая страна",
+        chevron = true,
+    ) {
+        onFind()
+    }
+    settings.place?.let { place ->
+        PanelRow(env, "city:custom", place.title, selected = true) { }
+    }
     City.entries.forEach { city ->
-        PanelRow(env, "city:${city.name}", city.title, selected = settings.city == city) {
+        PanelRow(env, "city:${city.name}", city.title, selected = settings.place == null && settings.city == city) {
             settings.updateCity(city)
         }
     }
 }
 
 @Composable
-private fun DreamPage(env: RowEnv, onOpen: () -> Unit) {
+private fun DreamPage(env: RowEnv, settings: LauncherSettings, onOpen: () -> Unit) {
+    PanelRow(
+        env, "dream:after", "Показывать",
+        value = settings.ambient.title,
+        description = "Часы и\u00A0погода в\u00A0простое",
+        onStep = { settings.updateAmbient(settings.ambient.step(it)) },
+    ) {
+        settings.updateAmbient(settings.ambient.step(1))
+    }
+    PanelRow(
+        env, "dream:awake", "Не\u00A0гасить экран",
+        description = "Стик не\u00A0уснёт на\u00A0фоновом экране",
+        toggle = settings.ambientAwake,
+    ) {
+        settings.updateAmbientAwake(!settings.ambientAwake)
+    }
     PanelHint(
-        "Крупные часы поверх обоев Полки. Фон медленно движется, а\u00A0часы раз в\u00A0минуту чуть смещаются, " +
-            "чтобы экран не\u00A0выгорал.",
+        "Полкой не\u00A0пользуются: ряды гаснут, остаются часы, дата и\u00A0погода. " +
+            "Любая кнопка пульта возвращает всё на\u00A0место.",
     )
-    PanelRow(env, "dream:open", "Выбрать заставку") { onOpen() }
-    PanelHint("В настройках Android выбери «Полка». Обои, формат времени и\u00A0дата берутся отсюда.")
+    PanelRow(env, "dream:open", "Заставка Android") { onOpen() }
+    PanelHint(
+        "Когда открыто другое приложение, работает заставка Android. " +
+            "Выбери в\u00A0ней «Полка»: те\u00A0же часы и\u00A0погода поверх обоев.",
+    )
 }
 
 @Composable

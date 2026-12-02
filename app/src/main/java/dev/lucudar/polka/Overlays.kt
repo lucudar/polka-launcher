@@ -93,6 +93,7 @@ fun OverlayHost(c: HomeController) {
                     onCheckUpdate = { c.checkUpdate() },
                     onInstallUpdate = { c.installUpdate() },
                     onMeasure = { c.startMeasure() },
+                    onFindCity = { c.findCity() },
                     onResetFavorites = { c.onResetFavorites() },
                     onResetStats = { c.onResetStats() },
                     onClosed = { c.closeSettings() },

@@ -17,6 +17,9 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.res.ResourcesCompat
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.launch
 import java.time.LocalDateTime
 import kotlin.random.Random
 
@@ -32,11 +35,15 @@ class PolkaDream : DreamService() {
     private var block: View? = null
     private var clock: TextView? = null
     private var date: TextView? = null
+    private var weatherLine: TextView? = null
+    private var weather: WeatherModel? = null
+    private val scope = MainScope()
     private var zoom: ObjectAnimator? = null
 
     private val tick = object : Runnable {
         override fun run() {
             updateText()
+            refreshWeather()
             drift()
             handler.postDelayed(this, 60_000L - System.currentTimeMillis() % 60_000L)
         }
@@ -48,18 +55,21 @@ class PolkaDream : DreamService() {
         isFullscreen = true
         isScreenBright = true
         settings = LauncherSettings(this)
+        weather = WeatherModel(this)
         setContentView(buildContent())
     }
 
     override fun onDreamingStarted() {
         super.onDreamingStarted()
         updateText()
+        refreshWeather()
         handler.postDelayed(tick, 60_000L - System.currentTimeMillis() % 60_000L)
         if (!settings.reduceMotion) startZoom()
     }
 
     override fun onDreamingStopped() {
         handler.removeCallbacksAndMessages(null)
+        scope.coroutineContext.cancelChildren()
         zoom?.cancel()
         zoom = null
         super.onDreamingStopped()
@@ -67,6 +77,7 @@ class PolkaDream : DreamService() {
 
     override fun onDetachedFromWindow() {
         handler.removeCallbacksAndMessages(null)
+        scope.coroutineContext.cancelChildren()
         zoom?.cancel()
         super.onDetachedFromWindow()
     }
@@ -112,6 +123,15 @@ class PolkaDream : DreamService() {
         }
         column.addView(clock, LinearLayout.LayoutParams(wrap, wrap))
         column.addView(date, LinearLayout.LayoutParams(wrap, wrap))
+        weatherLine = TextView(this).apply {
+            typeface = ResourcesCompat.getFont(this@PolkaDream, R.font.onest_regular)
+            textSize = 28f
+            setTextColor(Color.rgb(0xF3, 0xF5, 0xF7))
+            setShadowLayer(dp(12).toFloat(), 0f, dp(2).toFloat(), Color.argb(110, 0, 0, 0))
+            setPadding(dp(4), dp(12), 0, 0)
+            visibility = View.GONE
+        }
+        column.addView(weatherLine, LinearLayout.LayoutParams(wrap, wrap))
         block = column
         root.addView(
             column,
@@ -127,6 +147,21 @@ class PolkaDream : DreamService() {
         clock?.text = now.clockText(this, settings.clock)
         date?.text = if (settings.showDate) now.dateText() else ""
         date?.visibility = if (settings.showDate) View.VISIBLE else View.GONE
+        val fresh = if (settings.weatherOn) weather?.current(settings.spot) else null
+        weatherLine?.text = fresh?.let {
+            listOf(it.tempText, it.word).filter { part -> part.isNotEmpty() }.joinToString(" ") + ", " + it.place.title
+        }
+        weatherLine?.visibility = if (fresh != null) View.VISIBLE else View.GONE
+    }
+
+    /** Погода в заставке обновляется сама: в сеть не чаще раза в 30 минут, как на главном экране. */
+    private fun refreshWeather() {
+        val model = weather ?: return
+        if (!settings.weatherOn) return
+        scope.launch {
+            model.refresh(settings.spot, force = false)
+            updateText()
+        }
     }
 
     /** Смещение до 40 dp от исходного места: заметно для пикселей, незаметно для глаза. */

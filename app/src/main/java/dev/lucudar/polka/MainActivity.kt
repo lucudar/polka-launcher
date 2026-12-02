@@ -38,12 +38,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         home.onScreen = false
+        home.onStop()
         super.onStop()
         home.warmOverlay()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (::home.isInitialized && home.throttle(event)) return true
+        if (::home.isInitialized && (home.onKey(event) || home.throttle(event))) return true
         return super.dispatchKeyEvent(event)
     }
 }

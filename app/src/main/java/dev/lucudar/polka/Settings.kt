@@ -86,6 +86,15 @@ enum class Effects(val title: String) {
     Lite("лёгкие"),
 }
 
+/** Фоновый экран: через сколько минут без нажатий вместо рядов остаются часы, дата и погода. */
+enum class AmbientAfter(val title: String, val minutes: Int) {
+    Off("выключен", 0),
+    M1("через 1\u00A0мин", 1),
+    M3("через 3\u00A0мин", 3),
+    M5("через 5\u00A0мин", 5),
+    M10("через 10\u00A0мин", 10),
+}
+
 /** Шаг по кругу для настроек с несколькими значениями: OK и стрелки вправо/влево. */
 inline fun <reified E : Enum<E>> E.step(delta: Int): E {
     val values = enumValues<E>()
@@ -162,6 +171,41 @@ class LauncherSettings(context: Context) {
         private set
     var effects by mutableStateOf(prefs.readEnum(K_EFFECTS, Effects.Auto))
         private set
+
+    /** Фоновый экран: часы, дата и погода вместо рядов, когда Полкой не пользуются. */
+    var ambient by mutableStateOf(prefs.readEnum(K_AMBIENT, AmbientAfter.M3))
+        private set
+
+    /** Пока показан фоновый экран, стик не засыпает и не уходит в системную заставку. */
+    var ambientAwake by mutableStateOf(prefs.getBoolean(K_AMBIENT_AWAKE, true))
+        private set
+
+    /** Свой город из поиска. Пока его нет, погода берётся для города из списка. */
+    var place by mutableStateOf(prefs.readPlace(K_PLACE, K_PLACE_LAT, K_PLACE_LON))
+        private set
+
+    /** Место, для которого показываем погоду: свой город или выбранный из списка. */
+    val spot: Place
+        get() = place ?: city.place
+
+    fun updateAmbient(value: AmbientAfter) {
+        ambient = value
+        prefs.edit().putString(K_AMBIENT, value.name).apply()
+    }
+
+    fun updateAmbientAwake(value: Boolean) {
+        ambientAwake = value
+        prefs.edit().putBoolean(K_AMBIENT_AWAKE, value).apply()
+    }
+
+    fun updatePlace(value: Place) {
+        place = value
+        prefs.edit()
+            .putString(K_PLACE, value.title)
+            .putString(K_PLACE_LAT, value.lat.toString())
+            .putString(K_PLACE_LON, value.lon.toString())
+            .apply()
+    }
 
     /** Без обоев: однотонный фон. Видеочипу не нужно каждый кадр читать картинку на весь экран. */
     var plainBackground by mutableStateOf(prefs.getBoolean(K_PLAIN, false))
@@ -289,7 +333,8 @@ class LauncherSettings(context: Context) {
 
     fun updateCity(value: City) {
         city = value
-        prefs.edit().putString(K_CITY, value.name).apply()
+        place = null
+        prefs.edit().putString(K_CITY, value.name).remove(K_PLACE).remove(K_PLACE_LAT).remove(K_PLACE_LON).apply()
     }
 
     fun updateAutoUpdate(value: Boolean) {
@@ -360,8 +405,10 @@ class LauncherSettings(context: Context) {
             .remove(K_TILES).remove(K_LABELS).remove(K_BRIGHTNESS).remove(K_AUTOSTART)
             .remove(K_SHOW_FAVS).remove(K_SHOW_ALL).remove(K_ROW_TITLES).remove(K_ADD_TILES)
             .remove(K_WIFI).remove(K_EFFECTS).remove(K_PLAIN).remove(K_WALL_LAYER)
-            .remove(K_SHOW_RECENT)
+            .remove(K_SHOW_RECENT).remove(K_AMBIENT).remove(K_AMBIENT_AWAKE)
             .apply()
+        ambient = AmbientAfter.M3
+        ambientAwake = true
         plainBackground = false
         wallLayer = false
         showRecent = true
@@ -412,6 +459,11 @@ class LauncherSettings(context: Context) {
         const val K_PLAIN = "plain_background"
         const val K_WALL_LAYER = "wall_layer"
         const val K_SHOW_RECENT = "show_recent"
+        const val K_AMBIENT = "ambient_after"
+        const val K_AMBIENT_AWAKE = "ambient_awake"
+        const val K_PLACE = "weather_place"
+        const val K_PLACE_LAT = "weather_place_lat"
+        const val K_PLACE_LON = "weather_place_lon"
     }
 }
 
@@ -446,6 +498,13 @@ private inline fun <reified E : Enum<E>> SharedPreferences.readEnum(key: String,
 
 private fun SharedPreferences.readSet(key: String): Set<String> =
     getString(key, null)?.split('\n')?.filterTo(LinkedHashSet()) { it.isNotBlank() } ?: emptySet()
+
+private fun SharedPreferences.readPlace(title: String, lat: String, lon: String): Place? {
+    val name = getString(title, null) ?: return null
+    val latitude = getString(lat, null)?.toDoubleOrNull() ?: return null
+    val longitude = getString(lon, null)?.toDoubleOrNull() ?: return null
+    return Place(name, latitude, longitude)
+}
 
 private fun List<AppRow>.toJson(): String = JSONArray().also { array ->
     forEach { row ->

@@ -50,8 +50,15 @@ enum class City(val title: String, val lat: Double, val lon: Double) {
     Almaty("Алматы", 43.2220, 76.8512),
 }
 
+/** Место для погоды: город из списка выше или найденный поиском, см. CitySearch.kt. */
 @Immutable
-data class WeatherNow(val temp: Double, val code: Int, val city: City, val at: Long)
+data class Place(val title: String, val lat: Double, val lon: Double)
+
+val City.place: Place
+    get() = Place(title, lat, lon)
+
+@Immutable
+data class WeatherNow(val temp: Double, val code: Int, val place: Place, val at: Long)
 
 /** «+3°», «–5°», «0°»: минус коротким тире, как на табло; у шрифта нет отдельного знака минуса. */
 val WeatherNow.tempText: String
@@ -99,16 +106,22 @@ class WeatherModel(context: Context) {
         private set
 
     /** Для шапки: только свежая погода выбранного города, иначе ничего, а не вчерашние цифры. */
-    fun current(city: City): WeatherNow? =
-        now?.takeIf { it.city == city && System.currentTimeMillis() - it.at < STALE_MS }
+    fun current(place: Place): WeatherNow? =
+        now?.takeIf { it.place == place && System.currentTimeMillis() - it.at < STALE_MS }
+
+    fun current(city: City): WeatherNow? = current(city.place)
 
     suspend fun refresh(city: City, force: Boolean) {
+        refresh(city.place, force)
+    }
+
+    suspend fun refresh(place: Place, force: Boolean) {
         val cached = now
-        if (!force && cached != null && cached.city == city && System.currentTimeMillis() - cached.at < FRESH_MS) return
+        if (!force && cached != null && cached.place == place && System.currentTimeMillis() - cached.at < FRESH_MS) return
         if (loading) return
         loading = true
         try {
-            val fresh = fetch(city)
+            val fresh = fetch(place)
             now = fresh
             failed = false
             write(fresh)
@@ -121,9 +134,9 @@ class WeatherModel(context: Context) {
         }
     }
 
-    private suspend fun fetch(city: City): WeatherNow = withContext(Dispatchers.IO) {
+    private suspend fun fetch(place: Place): WeatherNow = withContext(Dispatchers.IO) {
         val url = URL(
-            "https://api.open-meteo.com/v1/forecast?latitude=${city.lat}&longitude=${city.lon}" +
+            "https://api.open-meteo.com/v1/forecast?latitude=${place.lat}&longitude=${place.lon}" +
                 "&current=temperature_2m,weather_code&timezone=auto",
         )
         val connection = url.openConnection() as HttpURLConnection
@@ -137,7 +150,7 @@ class WeatherModel(context: Context) {
             WeatherNow(
                 temp = current.getDouble("temperature_2m"),
                 code = current.getInt("weather_code"),
-                city = city,
+                place = place,
                 at = System.currentTimeMillis(),
             )
         } finally {
@@ -147,11 +160,13 @@ class WeatherModel(context: Context) {
 
     private fun read(): WeatherNow? {
         if (!prefs.contains("at")) return null
-        val city = City.entries.firstOrNull { it.name == prefs.getString("city", null) } ?: return null
+        val title = prefs.getString("place", null) ?: return null
+        val lat = prefs.getString("lat", null)?.toDoubleOrNull() ?: return null
+        val lon = prefs.getString("lon", null)?.toDoubleOrNull() ?: return null
         return WeatherNow(
             temp = prefs.getFloat("temp", 0f).toDouble(),
             code = prefs.getInt("code", -1),
-            city = city,
+            place = Place(title, lat, lon),
             at = prefs.getLong("at", 0L),
         )
     }
@@ -160,7 +175,9 @@ class WeatherModel(context: Context) {
         prefs.edit()
             .putFloat("temp", value.temp.toFloat())
             .putInt("code", value.code)
-            .putString("city", value.city.name)
+            .putString("place", value.place.title)
+            .putString("lat", value.place.lat.toString())
+            .putString("lon", value.place.lon.toString())
             .putLong("at", value.at)
             .apply()
     }

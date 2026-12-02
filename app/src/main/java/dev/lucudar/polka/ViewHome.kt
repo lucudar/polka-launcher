@@ -25,6 +25,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -216,13 +217,16 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
             }
         }
         activity.lifecycleScope.launch {
-            snapshotFlow { Triple(settings.weatherOn, settings.city, onScreen) }.collectLatest { (on, city, shown) ->
+            snapshotFlow { Triple(settings.weatherOn, settings.spot, onScreen) }.collectLatest { (on, spot, shown) ->
                 if (!on || !shown) return@collectLatest
                 while (true) {
-                    weather.refresh(city, force = false)
+                    weather.refresh(spot, force = false)
                     delay(10 * 60_000L)
                 }
             }
+        }
+        activity.lifecycleScope.launch {
+            snapshotFlow { settings.ambient }.collect { armAmbient() }
         }
         tickClock()
     }
@@ -233,17 +237,21 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
         tickClock()
         recent = stats.recent()
         reload()
+        armAmbient()
         if (settings.autoUpdate && updater.due()) {
             activity.lifecycleScope.launch {
                 delay(5_000)
                 updater.check()
             }
         }
-        if (settings.weatherOn) activity.lifecycleScope.launch { weather.refresh(settings.city, force = false) }
+        if (settings.weatherOn) activity.lifecycleScope.launch { weather.refresh(settings.spot, force = false) }
     }
 
     /** Home на главном экране: всё закрыть, ряды в начало, фокус на первую плитку. */
     fun onHome() {
+        cityDialog?.dismiss()
+        leaveAmbient()
+        armAmbient()
         menu = null
         settingsOpen = false
         pickerFor = null
@@ -317,6 +325,10 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
             val now = LocalDateTime.now()
             topBar.clock.text = now.clockText(context, settings.clock)
             topBar.date.text = now.dateText()
+            if (ambientOn) {
+                updateAmbient()
+                ambient.drift(animate = !settings.reduceMotion && !lite)
+            }
             val ms = System.currentTimeMillis()
             main.postDelayed(this, 60_000L - ms % 60_000L + 50L)
         }
@@ -390,7 +402,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
         solid = settings.solidGlass,
         clock = settings.clock,
         showDate = settings.showDate,
-        weather = if (settings.weatherOn) weather.current(settings.city) else null,
+        weather = if (settings.weatherOn) weather.current(settings.spot) else null,
         update = updater.available?.version,
         showWifi = settings.showWifi,
         net = net,
@@ -408,6 +420,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
         if (previous?.clock != m.clock) tickClock()
         renderTopBar(m)
         if (previous == null || shelvesDiffer(previous, m)) renderShelves(m)
+        if (ambientOn) updateAmbient()
     }
 
     /** Ряды зависят не от всего: обои, шапка, сеть, погода и открытая панель их не трогают. */
@@ -734,7 +747,11 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
         if (overlayAdded) return
         overlayAdded = true
         overlay.setContent { OverlayHost(this@HomeController) }
-        root.addView(overlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        // Слой меню встаёт под фоновый экран: тот всегда верхний.
+        root.addView(
+            overlay, root.indexOfChild(ambient),
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
     }
 
     /** Полка ушла с экрана: слой собирается сейчас, пока этого никто не видит. */
@@ -873,7 +890,7 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
     }
 
     fun refreshWeather() {
-        activity.lifecycleScope.launch { weather.refresh(settings.city, force = true) }
+        activity.lifecycleScope.launch { weather.refresh(settings.spot, force = true) }
     }
 
     fun checkUpdate() {
@@ -903,6 +920,116 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
             else -> "обои"
         }
         return wall + if (lite) ", лёгкие эффекты" else ", полные эффекты"
+    }
+
+    // ---------- Фоновый экран и поиск города ----------
+
+    private val ambient = AmbientView(context)
+    private var ambientOn = false
+    private var wakeKey = -1
+    private var cityDialog: CityDialog? = null
+    private val showAmbient = Runnable { enterAmbient() }
+
+    /**
+     * Каждая кнопка пульта начинает отсчёт простоя заново. Если показан фоновый экран, первая кнопка
+     * только возвращает ряды: приложение под фокусом от неё не откроется.
+     */
+    fun onKey(event: KeyEvent): Boolean {
+        if (ambientOn) {
+            if (event.action == KeyEvent.ACTION_DOWN) wakeKey = event.keyCode
+            leaveAmbient()
+            armAmbient()
+            return true
+        }
+        if (wakeKey == event.keyCode) {
+            // Та же кнопка ещё зажата или отпускается: её нажатие уже ушло на пробуждение.
+            if (event.action == KeyEvent.ACTION_UP) wakeKey = -1
+            return true
+        }
+        wakeKey = -1
+        armAmbient()
+        return false
+    }
+
+    /** Полка ушла с экрана: фоновый экран и его отсчёт выключаются сразу. */
+    fun onStop() {
+        main.removeCallbacks(showAmbient)
+        cityDialog?.dismiss()
+        wakeKey = -1
+        leaveAmbient(animate = false)
+    }
+
+    private fun armAmbient() {
+        main.removeCallbacks(showAmbient)
+        val minutes = settings.ambient.minutes
+        if (minutes > 0 && onScreen && !ambientOn) main.postDelayed(showAmbient, minutes * 60_000L)
+    }
+
+    private fun enterAmbient() {
+        if (ambientOn || !onScreen || settings.ambient == AmbientAfter.Off) return
+        // Идёт замер плавности, переставляют плитку или открыт поиск города: не мешаем, отсчёт заново.
+        if (speed.running || moving != null || cityDialog != null) {
+            armAmbient()
+            return
+        }
+        ambientOn = true
+        updateAmbient()
+        ambient.center()
+        ambient.animate().cancel()
+        ambient.visibility = View.VISIBLE
+        // Ряды, шапка и слой меню с нулевой непрозрачностью не рисуются вовсе, а фокус остаётся где был.
+        if (settings.reduceMotion || lite) {
+            ambient.alpha = 1f
+            content.alpha = 0f
+            overlay.alpha = 0f
+        } else {
+            ambient.alpha = 0f
+            ambient.animate().alpha(1f).setDuration(500).start()
+            content.animate().alpha(0f).setDuration(500).start()
+            overlay.animate().alpha(0f).setDuration(500).start()
+        }
+        if (settings.ambientAwake) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun leaveAmbient(animate: Boolean = true) {
+        if (!ambientOn) return
+        ambientOn = false
+        activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        content.animate().cancel()
+        overlay.animate().cancel()
+        ambient.animate().cancel()
+        content.alpha = 1f
+        overlay.alpha = 1f
+        if (animate && !settings.reduceMotion && !lite) {
+            ambient.animate().alpha(0f).setDuration(160).withEndAction { ambient.visibility = View.GONE }.start()
+        } else {
+            ambient.visibility = View.GONE
+        }
+    }
+
+    private fun updateAmbient() {
+        val now = LocalDateTime.now()
+        ambient.show(
+            time = now.clockText(context, settings.clock),
+            day = if (settings.showDate) now.dateText() else null,
+            weather = if (settings.weatherOn) weather.current(settings.spot) else null,
+        )
+    }
+
+    /** Свой город для погоды: окно с полем ввода поверх настроек, клавиатура системная. */
+    fun findCity() {
+        if (cityDialog != null) return
+        val dialog = CityDialog(activity, settings.accent.color.argb, settings.accent.on.argb, activity.lifecycleScope) { place ->
+            settings.updatePlace(place)
+            if (!settings.weatherOn) settings.updateWeatherOn(true)
+            refreshWeather()
+        }
+        dialog.setOnDismissListener {
+            cityDialog = null
+            armAmbient()
+        }
+        cityDialog = dialog
+        dialog.show()
     }
 
     // ---------- Подсказки внизу ----------
@@ -977,6 +1104,10 @@ class HomeController(private val activity: MainActivity) : ShelfHost {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
                 .apply { bottomMargin = ctx.pxi(Space.xxxl) },
         )
+
+        // Фоновый экран поверх всего. Пока Полкой пользуются, он скрыт и ничего не стоит.
+        ambient.visibility = View.GONE
+        root.addView(ambient, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
         overlay.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         overlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
