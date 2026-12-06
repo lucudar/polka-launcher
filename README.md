@@ -16,6 +16,9 @@
 в Releases (`polka-<версия>.apk`) и в артефакте `polka-apk` у запуска. Короткий отчёт
 о последней сборке, с ошибками компиляции, если они были, пишется в ветку `ci-status`.
 
+**Проверка PR.** Каждый pull request собирает debug APK и запускает unit-тесты.
+Проверка `pr-check` не публикует релиз и не пишет в `ci-status`. Её можно запустить вручную в Actions.
+
 **Android Studio.** Открой папку, дождись синхронизации Gradle, затем
 Gradle > app > Tasks > build > `assembleRelease`. APK будет в `app/build/outputs/apk/release/`.
 
