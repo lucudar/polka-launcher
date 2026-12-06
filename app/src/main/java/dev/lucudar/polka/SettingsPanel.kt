@@ -66,6 +66,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import android.view.KeyEvent as NativeKeyEvent
@@ -1015,7 +1016,7 @@ private fun Toggle(on: Boolean, focused: Boolean) {
     ) {
         Box(
             Modifier
-                .offset(x = shift)
+                .offset { IntOffset(shift.roundToPx(), 0) }
                 .size(18.dp)
                 .clip(CircleShape)
                 .background(knob),

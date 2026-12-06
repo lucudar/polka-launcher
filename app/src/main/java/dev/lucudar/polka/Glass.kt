@@ -50,6 +50,9 @@ fun Modifier.glass(
     val backdrop = LocalBackdrop.current
     val look = LocalLook.current
     var origin by remember { mutableStateOf(Offset.Zero) }
+    val highlight = remember {
+        Brush.verticalGradient(0f to Color.White.copy(alpha = 0.10f), 0.5f to Color.Transparent)
+    }
     this
         .onGloballyPositioned { origin = it.positionInRoot() }
         // Тень панели на Mali-G31 стоит заметно: в лёгком режиме её нет, кромка и тон держат форму.
@@ -77,7 +80,7 @@ fun Modifier.glass(
                 if (look.wallDim > 0f) drawRect(Color.Black.copy(alpha = look.wallDim))
                 drawRect(if (dense) look.glassDense else look.glassTint)
             }
-            drawRect(Brush.verticalGradient(0f to Color.White.copy(alpha = 0.10f), 0.5f to Color.Transparent))
+            drawRect(highlight)
         }
         .border(1.dp, Palette.hairline, shape)
 }

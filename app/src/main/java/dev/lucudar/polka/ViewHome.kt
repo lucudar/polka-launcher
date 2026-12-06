@@ -1226,6 +1226,7 @@ class RowsHost(context: Context) : FrameLayout(context) {
     var calm = false
     var lite = false
     private var target = 0f
+    private val layoutClip = android.graphics.Rect()
 
     init {
         clipChildren = false
@@ -1246,9 +1247,9 @@ class RowsHost(context: Context) : FrameLayout(context) {
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         column.layout(0, 0, column.measuredWidth, column.measuredHeight)
-        val bounds = clipBounds
-        if (bounds == null || bounds.right != width || bounds.bottom != height) {
-            clipBounds = android.graphics.Rect(0, 0, width, height)
+        if (!getClipBounds(layoutClip) || layoutClip.right != width || layoutClip.bottom != height) {
+            layoutClip.set(0, 0, width, height)
+            clipBounds = layoutClip
         }
         // Ряд удалили или он стал короче: не оставлять пустоту внизу.
         val max = (column.measuredHeight - height).coerceAtLeast(0).toFloat()
